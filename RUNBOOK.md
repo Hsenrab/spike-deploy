@@ -60,7 +60,7 @@ az role assignment create `
   --scope $appScope
 ```
 
-The workflow also creates the app's PostgreSQL database through a resource-group-scoped Bicep module and reads the shared App Service plan. Grant only the deployment, plan/server read, and database operations below; it does not need Contributor on the shared group or server:
+The workflow also creates the app's PostgreSQL database through a resource-group-scoped Bicep module and associates the web app with the shared App Service plan. Grant only deployment, plan join/read, server read, and database/firewall operations below; it does not need Contributor on the shared group or server:
 
 ```powershell
 $sharedScope = az group show --name $sharedResourceGroup --query id -o tsv
@@ -69,10 +69,11 @@ $roleDefinition = @"
 {
   "Name": "$sharedRole",
   "IsCustom": true,
-  "Description": "Deploy the app database module, read the shared server and plan, create/read databases, and add app egress firewall rules.",
+  "Description": "Deploy app database/firewall resources and read/join the shared server and App Service plan.",
   "Actions": [
     "Microsoft.Resources/deployments/*",
     "Microsoft.Web/serverfarms/read",
+    "Microsoft.Web/serverfarms/join/action",
     "Microsoft.DBforPostgreSQL/flexibleServers/read",
     "Microsoft.DBforPostgreSQL/flexibleServers/databases/read",
     "Microsoft.DBforPostgreSQL/flexibleServers/databases/write",
@@ -124,7 +125,8 @@ $sharedWebRoleDefinition = @"
   "Actions": [
     "Microsoft.Resources/deployments/*",
     "Microsoft.Web/sites/*",
-    "Microsoft.Web/serverfarms/read"
+    "Microsoft.Web/serverfarms/read",
+    "Microsoft.Web/serverfarms/join/action"
   ],
   "NotActions": [],
   "AssignableScopes": ["$sharedScope"]
