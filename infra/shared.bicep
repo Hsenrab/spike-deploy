@@ -2,6 +2,8 @@
 param postgresServerName string
 @description('User principal name of the Microsoft Entra administrator.')
 param postgresAdministratorName string
+@description('Object ID of the Microsoft Entra administrator.')
+param postgresAdministratorObjectId string
 @description('Email address for the monthly budget alert.')
 param budgetAlertEmail string
 param location string = resourceGroup().location
@@ -34,8 +36,8 @@ resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
   name: postgresServerName
   location: location
   sku: {
-    name: 'Standard_B1ms'
-    tier: 'Burstable'
+    name: 'Standard_D2s_v3'
+    tier: 'GeneralPurpose'
   }
   properties: {
     version: '17'
@@ -62,7 +64,7 @@ resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
 
 resource postgresAdministrator 'Microsoft.DBforPostgreSQL/flexibleServers/administrators@2024-08-01' = {
   parent: postgres
-  name: 'ActiveDirectory'
+  name: postgresAdministratorObjectId
   properties: {
     principalName: postgresAdministratorName
     principalType: 'User'

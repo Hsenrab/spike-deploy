@@ -12,6 +12,8 @@ $sharedResourceGroup = "spike-shared-rg"
 $appResourceGroup = "spike-deploy-rg"
 $serverName = "spike-deploy-pg-$($subscriptionId.Substring(0, 8))"
 $postgresAdministratorName = az ad signed-in-user show --query userPrincipalName -o tsv
+$postgresAdministratorObjectId = az ad signed-in-user show --query id -o tsv
+$planInSameGroup = $false
 $budgetAlertEmail = "you@example.com"
 
 az group create --name $sharedResourceGroup --location $location
@@ -23,6 +25,7 @@ az deployment group create `
   --template-file ./infra/shared.bicep `
   --parameters postgresServerName=$serverName `
     postgresAdministratorName=$postgresAdministratorName `
+    postgresAdministratorObjectId=$postgresAdministratorObjectId `
     budgetAlertEmail=$budgetAlertEmail
 
 $planResourceId = az deployment group show `
@@ -32,7 +35,7 @@ $planResourceId = az deployment group show `
 Write-Host "Plan resource ID: $planResourceId"
 ```
 
-The PostgreSQL server uses `Standard_B1ms` (the smallest Burstable SKU), PostgreSQL 17, 32 GB storage, 30-day backups, and Microsoft Entra authentication only. The Log Analytics daily cap defaults to 0.1 GB. The monthly budget defaults to 100 in the subscription currency and alerts at 80%; it is scoped to the shared resource group and is alert-only. The app deployment adds PostgreSQL firewall rules for the web app's outbound IPs so it can reach the public server; re-deploy if those IPs change.
+The PostgreSQL server uses the backup-compatible `Standard_D2s_v3` General Purpose SKU, PostgreSQL 17, 32 GB storage, 30-day backups, and Microsoft Entra authentication only. This is a more expensive, 2-vCore tier than the previously considered smallest Burstable SKU. The Log Analytics daily cap defaults to 0.1 GB. The monthly budget defaults to 100 in the subscription currency and alerts at 80%; it is scoped to the shared resource group and is alert-only, and may not cover the higher compute cost. Check actual charges early in the cost review. The app deployment adds PostgreSQL firewall rules for the web app's outbound IPs so it can reach the public server; re-deploy if those IPs change.
 
 The Bicep resource types for budgets and PostgreSQL database/administrator child resources do not expose a tags property. The `app=shared` tag is applied to the taggable shared plan, server, and workspace; the web app receives `app=<appName>`.
 
@@ -75,6 +78,9 @@ $roleDefinition = @"
     "Microsoft.Web/serverfarms/read",
     "Microsoft.Web/serverfarms/join/action",
     "Microsoft.DBforPostgreSQL/flexibleServers/read",
+    "Microsoft.DBforPostgreSQL/flexibleServers/backups/read",
+    "Microsoft.DBforPostgreSQL/flexibleServers/backups/write",
+    "Microsoft.DBforPostgreSQL/flexibleServers/backups/delete",
     "Microsoft.DBforPostgreSQL/flexibleServers/databases/read",
     "Microsoft.DBforPostgreSQL/flexibleServers/databases/write",
     "Microsoft.DBforPostgreSQL/flexibleServers/firewallRules/read",
@@ -96,7 +102,7 @@ Role definitions and assignments may take several minutes to propagate. Your acc
 
 ## 3. Create the `production` environment and set variables
 
-In this repository, open **Settings → Environments → New environment**, name it `production`, and add these **variables** (not secrets):
+In this repository, open **Settings → Environments → New environment**, name it `production`, and under **Deployment branches and tags** select **Selected branches and tags**, then allow only the `main` branch. This restriction is required because the federated credential trusts the environment and does not independently limit the branch. Add these **variables** (not secrets):
 
 | Variable | Value |
 | --- | --- |
@@ -109,9 +115,9 @@ In this repository, open **Settings → Environments → New environment**, name
 | `APP_NAME` | `spike-deploy-demo` (must be globally unique) |
 | `DATABASE_NAME` | `spike_deploy` |
 | `PLAN_RESOURCE_ID` | `$planResourceId` |
-| `PLAN_IN_SAME_GROUP` | `false` |
+| `PLAN_IN_SAME_GROUP` | `$planInSameGroup` (`false`, or `true` if using the fallback below) |
 
-If a web app cannot use a plan in another resource group, set `PLAN_IN_SAME_GROUP` to `true`. The Bicep module will then put the web app in the shared group alongside the plan; the database module still targets the shared server. In that case the app resource group remains the deployment target, but the web app itself is in the shared group.
+If a web app cannot use a plan in another resource group, set `$planInSameGroup = $true` before continuing and use `true` for the `PLAN_IN_SAME_GROUP` environment variable. The Bicep module will then put the web app in the shared group alongside the plan; the database module still targets the shared server. In that case the app resource group remains the deployment target, but the web app itself is in the shared group.
 
 When using that fallback, additionally assign a custom role containing `Microsoft.Resources/deployments/*` and `Microsoft.Web/sites/*` at the shared resource-group scope. Those operations are needed only to deploy the web app there; do not grant shared-group Contributor.
 
@@ -155,23 +161,55 @@ az deployment group create `
     databaseName=$databaseName `
     postgresServerName=$serverName `
     sharedResourceGroupName=$sharedResourceGroup `
-    planResourceId=$planResourceId
+    planResourceId=$planResourceId `
+    planInSameGroup=$planInSameGroup
 ```
 
-Use `psql` on your laptop. Obtain an Entra token as the PostgreSQL administrator, then run this exact SQL (the principal name must match `APP_NAME`):
+Use `psql` on your laptop. Temporarily allow the laptop's current public IPv4 address through the server firewall. Remove the rule after provisioning, including if the query fails:
 
 ```powershell
-$env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
-psql "host=$serverName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
-  -c "SELECT * FROM pgaadauth_create_principal('spike-deploy-demo', false, false);"
-Remove-Item Env:PGPASSWORD
+$operatorIp = (Invoke-RestMethod -Uri "https://api.ipify.org").Trim()
+$provisioningRule = "operator-provisioning"
+az postgres flexible-server firewall-rule create `
+  --resource-group $sharedResourceGroup `
+  --name $serverName `
+  --rule-name $provisioningRule `
+  --start-ip-address $operatorIp `
+  --end-ip-address $operatorIp
+Start-Sleep -Seconds 120
+try {
+  $env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
+  psql "host=$serverName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
+    -c "SELECT * FROM pgaadauth_create_principal('spike-deploy-demo', false, false);"
+} finally {
+  Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+  az postgres flexible-server firewall-rule delete `
+    --resource-group $sharedResourceGroup `
+    --name $serverName `
+    --rule-name $provisioningRule `
+    --yes
+}
 ```
 
-This authorizes the web app's system-assigned managed identity without a database password. Keep the token only in the temporary process environment; do not save or print it.
+This authorizes the web app's system-assigned managed identity without a database password. Keep the token only in the temporary process environment; do not save or print it. If the laptop's public IP changes, recreate the temporary rule with its current address.
 
 ## 5. Push to `main` and watch deployment
 
 Commit and push the app changes to `main`. In **Actions → Deploy**, watch the run. Each deployment creates an on-demand server backup first; the workflow stops if that command fails. App Service runs `python manage.py migrate --noinput` in its startup command after the code package is deployed and before Gunicorn starts. This keeps migrations in the app release, but means a migration/startup failure prevents the new app from becoming healthy.
+
+Azure retains at most seven on-demand backups per server. Before pushing when seven are already retained, list them and delete the oldest expendable on-demand backup, keeping at least one known-good recovery point. Do not delete the only known-good backup. The shared custom role above includes the backup read, create, and delete permissions needed for this procedure:
+
+```powershell
+az postgres flexible-server backup list `
+  --resource-group $sharedResourceGroup `
+  --server-name $serverName `
+  --output table
+az postgres flexible-server backup delete `
+  --resource-group $sharedResourceGroup `
+  --server-name $serverName `
+  --name "<oldest-expendable-backup-name>" `
+  --yes
+```
 
 ## 6. Prove a failed backup stops deployment
 
@@ -197,11 +235,30 @@ Write-Host "Restore elapsed: $($restoreElapsed.ToString())"
 
 After Azure reports the new server ready, confirm its Entra administrator/auth settings and query `pg_database` on the restored server to verify `spike_deploy` exists. Record the restore duration and whether the identity/principal setup was preserved. A restored copy is separate from the live server; do not repoint the app for this test.
 
+Temporarily allow the laptop's current public IPv4 address through the restored server's firewall, wait for the rule to propagate, then remove it after the query:
+
 ```powershell
-$env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
-psql "host=$restoreName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
-  -c "SELECT datname FROM pg_database WHERE datname = 'spike_deploy';"
-Remove-Item Env:PGPASSWORD
+$operatorIp = (Invoke-RestMethod -Uri "https://api.ipify.org").Trim()
+$restoreFirewallRule = "operator-restore"
+az postgres flexible-server firewall-rule create `
+  --resource-group $sharedResourceGroup `
+  --name $restoreName `
+  --rule-name $restoreFirewallRule `
+  --start-ip-address $operatorIp `
+  --end-ip-address $operatorIp
+Start-Sleep -Seconds 120
+try {
+  $env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
+  psql "host=$restoreName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
+    -c "SELECT datname FROM pg_database WHERE datname = 'spike_deploy';"
+} finally {
+  Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+  az postgres flexible-server firewall-rule delete `
+    --resource-group $sharedResourceGroup `
+    --name $restoreName `
+    --rule-name $restoreFirewallRule `
+    --yes
+}
 ```
 
 ## 8. Check cost

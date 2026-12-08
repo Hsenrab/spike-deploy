@@ -45,6 +45,10 @@ resource webApp 'Microsoft.Web/sites@2023-12-01' = {
           name: 'ENABLE_ORYX_BUILD'
           value: 'true'
         }
+        {
+          name: 'DISABLE_COLLECTSTATIC'
+          value: 'true'
+        }
       ]
     }
   }
