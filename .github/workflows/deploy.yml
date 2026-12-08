@@ -1,0 +1,99 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      APP_RESOURCE_GROUP: ${{ vars.APP_RESOURCE_GROUP }}
+      SHARED_RESOURCE_GROUP: ${{ vars.SHARED_RESOURCE_GROUP }}
+      POSTGRES_SERVER_NAME: ${{ vars.POSTGRES_SERVER_NAME }}
+      APP_NAME: ${{ vars.APP_NAME }}
+      DATABASE_NAME: ${{ vars.DATABASE_NAME }}
+      PLAN_RESOURCE_ID: ${{ vars.PLAN_RESOURCE_ID }}
+      PLAN_IN_SAME_GROUP: ${{ vars.PLAN_IN_SAME_GROUP }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Create on-demand pre-deploy backup
+        run: |
+          az postgres flexible-server backup create \
+            --resource-group "$SHARED_RESOURCE_GROUP" \
+            --name "$POSTGRES_SERVER_NAME" \
+            --backup-name "pre-deploy-$(date -u +%Y%m%d%H%M%S)"
+
+      - name: Deploy app infrastructure
+        run: |
+          az deployment group create \
+            --resource-group "$APP_RESOURCE_GROUP" \
+            --name app \
+            --template-file infra/app.bicep \
+            --parameters \
+              appName="$APP_NAME" \
+              databaseName="$DATABASE_NAME" \
+              postgresServerName="$POSTGRES_SERVER_NAME" \
+              sharedResourceGroupName="$SHARED_RESOURCE_GROUP" \
+              planResourceId="$PLAN_RESOURCE_ID" \
+              planInSameGroup="${PLAN_IN_SAME_GROUP:-false}"
+
+          web_app_resource_group="$APP_RESOURCE_GROUP"
+          if [[ "${PLAN_IN_SAME_GROUP:-false}" == "true" ]]; then
+            web_app_resource_group="$SHARED_RESOURCE_GROUP"
+          fi
+          echo "WEB_APP_RESOURCE_GROUP=$web_app_resource_group" >> "$GITHUB_ENV"
+          echo "APP_URL=$(az deployment group show \
+            --resource-group "$APP_RESOURCE_GROUP" \
+            --name "app" \
+            --query 'properties.outputs.webAppUrl.value' -o tsv)" >> "$GITHUB_ENV"
+
+      - name: Configure startup database migrations
+        run: |
+          az webapp config set \
+            --resource-group "$WEB_APP_RESOURCE_GROUP" \
+            --name "$APP_NAME" \
+            --startup-file 'python manage.py migrate --noinput && gunicorn config.wsgi:application --bind=0.0.0.0:8000'
+
+      - name: Deploy application code
+        run: |
+          cd app
+          zip -r ../app.zip .
+          cd ..
+          az webapp deploy \
+            --resource-group "$WEB_APP_RESOURCE_GROUP" \
+            --name "$APP_NAME" \
+            --src-path app.zip \
+            --type zip
+
+      - name: Check home page
+        run: |
+          for _ in {1..18}; do
+            status=$(curl --silent --show-error --output response.txt --write-out '%{http_code}' "$APP_URL/" || true)
+            if [[ "$status" == "200" ]] && grep -q 'Hello' response.txt; then
+              cat response.txt
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Home page did not return HTTP 200 with Hello."
+          cat response.txt || true
+          exit 1
