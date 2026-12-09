@@ -38,12 +38,22 @@ jobs:
           tenant-id: ${{ env.AZURE_TENANT_ID }}
           subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Create on-demand pre-deploy backup
+      - name: Check PostgreSQL readiness and record restore point
         run: |
-          az postgres flexible-server backup create \
+          if ! state=$(az postgres flexible-server show \
             --resource-group "$SHARED_RESOURCE_GROUP" \
             --name "$POSTGRES_SERVER_NAME" \
-            --backup-name "pre-deploy-$(date -u +%Y%m%d%H%M%S)"
+            --query state -o tsv); then
+            echo "Could not check PostgreSQL server readiness."
+            exit 1
+          fi
+          if [[ "$state" != "Ready" ]]; then
+            echo "PostgreSQL server is not Ready (state: $state)."
+            exit 1
+          fi
+          restore_point=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          printf 'Pre-deploy restore point (UTC): `%s`\n' \
+            "$restore_point" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Deploy app infrastructure
         run: |

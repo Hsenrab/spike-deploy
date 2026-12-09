@@ -35,7 +35,7 @@ $planResourceId = az deployment group show `
 Write-Host "Plan resource ID: $planResourceId"
 ```
 
-The PostgreSQL server uses the backup-compatible `Standard_D2s_v3` General Purpose SKU, PostgreSQL 17, 32 GB storage, 30-day backups, and Microsoft Entra authentication only. This is a more expensive, 2-vCore tier than the previously considered smallest Burstable SKU. The Log Analytics daily cap defaults to 0.1 GB. The monthly budget defaults to 100 in the subscription currency and alerts at 80%; it is scoped to the shared resource group and is alert-only, and may not cover the higher compute cost. Check actual charges early in the cost review. The app deployment adds PostgreSQL firewall rules for the web app's outbound IPs so it can reach the public server; re-deploy if those IPs change.
+The PostgreSQL server uses the smallest Burstable `Standard_B1ms` SKU, PostgreSQL 17, 32 GB storage, 30-day backups, and Microsoft Entra authentication only. The Log Analytics daily cap defaults to 0.1 GB. The monthly budget defaults to 100 in the subscription currency and alerts at 80%; it is scoped to the shared resource group and is alert-only. Check actual charges early in the cost review. The app deployment adds PostgreSQL firewall rules for the web app's outbound IPs so it can reach the public server; re-deploy if those IPs change.
 
 The Bicep resource types for budgets and PostgreSQL database/administrator child resources do not expose a tags property. The `app=shared` tag is applied to the taggable shared plan, server, and workspace; the web app receives `app=<appName>`.
 
@@ -52,7 +52,10 @@ $federatedCredential = @{
   subject = "repo:Hsenrab/spike-deploy:environment:production"
   audiences = @("api://AzureADTokenExchange")
 } | ConvertTo-Json -Compress
-az ad app federated-credential create --id $clientId --parameters $federatedCredential
+$federatedCredentialFile = Join-Path ([System.IO.Path]::GetTempPath()) "spike-deploy-federated-credential.json"
+$federatedCredential | Set-Content -Path $federatedCredentialFile -Encoding ASCII
+az ad app federated-credential create --id $clientId --parameters $federatedCredentialFile
+Remove-Item $federatedCredentialFile
 
 $appScope = az group show --name $appResourceGroup --query id -o tsv
 $servicePrincipalObjectId = az ad sp show --id $clientId --query id -o tsv
@@ -78,9 +81,6 @@ $roleDefinition = @"
     "Microsoft.Web/serverfarms/read",
     "Microsoft.Web/serverfarms/join/action",
     "Microsoft.DBforPostgreSQL/flexibleServers/read",
-    "Microsoft.DBforPostgreSQL/flexibleServers/backups/read",
-    "Microsoft.DBforPostgreSQL/flexibleServers/backups/write",
-    "Microsoft.DBforPostgreSQL/flexibleServers/backups/delete",
     "Microsoft.DBforPostgreSQL/flexibleServers/databases/read",
     "Microsoft.DBforPostgreSQL/flexibleServers/databases/write",
     "Microsoft.DBforPostgreSQL/flexibleServers/firewallRules/read",
@@ -90,7 +90,10 @@ $roleDefinition = @"
   "AssignableScopes": ["$sharedScope"]
 }
 "@
-az role definition create --role-definition $roleDefinition
+$roleDefinitionFile = Join-Path ([System.IO.Path]::GetTempPath()) "spike-deploy-shared-role.json"
+$roleDefinition | Set-Content -Path $roleDefinitionFile -Encoding ASCII
+az role definition create --role-definition $roleDefinitionFile
+Remove-Item $roleDefinitionFile
 az role assignment create `
   --assignee-object-id $servicePrincipalObjectId `
   --assignee-principal-type ServicePrincipal `
@@ -138,7 +141,10 @@ $sharedWebRoleDefinition = @"
   "AssignableScopes": ["$sharedScope"]
 }
 "@
-az role definition create --role-definition $sharedWebRoleDefinition
+$sharedWebRoleDefinitionFile = Join-Path ([System.IO.Path]::GetTempPath()) "spike-deploy-shared-web-role.json"
+$sharedWebRoleDefinition | Set-Content -Path $sharedWebRoleDefinitionFile -Encoding ASCII
+az role definition create --role-definition $sharedWebRoleDefinitionFile
+Remove-Item $sharedWebRoleDefinitionFile
 az role assignment create `
   --assignee-object-id $servicePrincipalObjectId `
   --assignee-principal-type ServicePrincipal `
@@ -165,28 +171,28 @@ az deployment group create `
     planInSameGroup=$planInSameGroup
 ```
 
-Use `psql` on your laptop. Temporarily allow the laptop's current public IPv4 address through the server firewall. Remove the rule after provisioning, including if the query fails:
+This step can be run in Azure Cloud Shell, which has `az` and `psql`, or on your laptop. Temporarily allow the operator's current public IPv4 address through the server firewall. Remove the rule after provisioning, including if the query fails:
 
 ```powershell
 $operatorIp = (Invoke-RestMethod -Uri "https://api.ipify.org").Trim()
 $provisioningRule = "operator-provisioning"
 az postgres flexible-server firewall-rule create `
   --resource-group $sharedResourceGroup `
-  --name $serverName `
-  --rule-name $provisioningRule `
+  --server-name $serverName `
+  --name $provisioningRule `
   --start-ip-address $operatorIp `
   --end-ip-address $operatorIp
 Start-Sleep -Seconds 120
 try {
   $env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
   psql "host=$serverName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
-    -c "SELECT * FROM pgaadauth_create_principal('spike-deploy-demo', false, false);"
+    -c "SELECT * FROM pgaadauth_create_principal('$appName', false, false);"
 } finally {
   Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
   az postgres flexible-server firewall-rule delete `
     --resource-group $sharedResourceGroup `
-    --name $serverName `
-    --rule-name $provisioningRule `
+    --server-name $serverName `
+    --name $provisioningRule `
     --yes
 }
 ```
@@ -195,33 +201,19 @@ This authorizes the web app's system-assigned managed identity without a databas
 
 ## 5. Push to `main` and watch deployment
 
-Commit and push the app changes to `main`. In **Actions → Deploy**, watch the run. Each deployment creates an on-demand server backup first; the workflow stops if that command fails. App Service runs `python manage.py migrate --noinput` in its startup command after the code package is deployed and before Gunicorn starts. This keeps migrations in the app release, but means a migration/startup failure prevents the new app from becoming healthy.
+Commit and push the app changes to `main`. In **Actions → Deploy**, watch the run. Before deploying, the workflow checks that the PostgreSQL server is `Ready` and records the current UTC time in the job summary as this deployment's restore point. If the check fails or the server is not ready, the deployment stops. App Service runs `python manage.py migrate --noinput` in its startup command after the code package is deployed and before Gunicorn starts. This keeps migrations in the app release, but means a migration/startup failure prevents the new app from becoming healthy.
 
-Azure retains at most seven on-demand backups per server. Before pushing when seven are already retained, list them and delete the oldest expendable on-demand backup, keeping at least one known-good recovery point. Do not delete the only known-good backup. The shared custom role above includes the backup read, create, and delete permissions needed for this procedure:
+## 6. Prove a failed readiness check stops deployment
 
-```powershell
-az postgres flexible-server backup list `
-  --resource-group $sharedResourceGroup `
-  --server-name $serverName `
-  --output table
-az postgres flexible-server backup delete `
-  --resource-group $sharedResourceGroup `
-  --server-name $serverName `
-  --name "<oldest-expendable-backup-name>" `
-  --yes
-```
-
-## 6. Prove a failed backup stops deployment
-
-Temporarily change the production environment variable `POSTGRES_SERVER_NAME` to a deliberately nonexistent name, then push a harmless commit to `main`. Confirm **Create on-demand pre-deploy backup** fails and that **Deploy app infrastructure** does not run. Restore the correct variable and use **Re-run all jobs** on that failed workflow. Do not leave the bad variable set.
+Temporarily change the production environment variable `POSTGRES_SERVER_NAME` to a deliberately nonexistent name, then push a harmless commit to `main`. Confirm **Check PostgreSQL readiness and record restore point** fails and that **Deploy app infrastructure** does not run. Restore the correct variable and use **Re-run all jobs** on that failed workflow. Do not leave the bad variable set.
 
 ## 7. Restore test and timing
 
-Choose a UTC restore point after the app database exists. Restore to a new server name, then measure how long the command takes:
+Use the UTC restore point recorded in the successful deployment's **Actions → Deploy** job summary. This step can be run in Azure Cloud Shell, which has `az` and `psql`, or on your laptop. Restore to a new server name, then measure how long the command takes:
 
 ```powershell
 $restoreName = "spike-deploy-restore-$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmm'))"
-$restoreTime = (Get-Date).ToUniversalTime().AddMinutes(-10).ToString("yyyy-MM-ddTHH:mm:ssZ")
+$restoreTime = "<UTC restore point from the job summary>"
 $restoreStarted = Get-Date
 az postgres flexible-server restore `
   --resource-group $sharedResourceGroup `
@@ -233,30 +225,37 @@ $restoreElapsed = (Get-Date) - $restoreStarted
 Write-Host "Restore elapsed: $($restoreElapsed.ToString())"
 ```
 
-After Azure reports the new server ready, confirm its Entra administrator/auth settings and query `pg_database` on the restored server to verify `spike_deploy` exists. Record the restore duration and whether the identity/principal setup was preserved. A restored copy is separate from the live server; do not repoint the app for this test.
+After Azure reports the new server ready, confirm its Entra administrator/auth settings and query `pg_database` on the restored server to verify `spike_deploy` exists. Record the restore duration and whether the identity/principal setup was preserved. A restored copy is separate from the live server; do not repoint the app for this test. Delete the restored server straight after the test.
 
-Temporarily allow the laptop's current public IPv4 address through the restored server's firewall, wait for the rule to propagate, then remove it after the query:
+Temporarily allow the Azure Cloud Shell's or laptop's current public IPv4 address through the restored server's firewall, wait for the rule to propagate, then remove it after the query:
 
 ```powershell
 $operatorIp = (Invoke-RestMethod -Uri "https://api.ipify.org").Trim()
 $restoreFirewallRule = "operator-restore"
-az postgres flexible-server firewall-rule create `
-  --resource-group $sharedResourceGroup `
-  --name $restoreName `
-  --rule-name $restoreFirewallRule `
-  --start-ip-address $operatorIp `
-  --end-ip-address $operatorIp
-Start-Sleep -Seconds 120
 try {
-  $env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
-  psql "host=$restoreName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
-    -c "SELECT datname FROM pg_database WHERE datname = 'spike_deploy';"
+  az postgres flexible-server firewall-rule create `
+    --resource-group $sharedResourceGroup `
+    --server-name $restoreName `
+    --name $restoreFirewallRule `
+    --start-ip-address $operatorIp `
+    --end-ip-address $operatorIp
+  Start-Sleep -Seconds 120
+  try {
+    $env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
+    psql "host=$restoreName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
+      -c "SELECT datname FROM pg_database WHERE datname = 'spike_deploy';"
+  } finally {
+    Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+    az postgres flexible-server firewall-rule delete `
+      --resource-group $sharedResourceGroup `
+      --server-name $restoreName `
+      --name $restoreFirewallRule `
+      --yes
+  }
 } finally {
-  Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-  az postgres flexible-server firewall-rule delete `
+  az postgres flexible-server delete `
     --resource-group $sharedResourceGroup `
     --name $restoreName `
-    --rule-name $restoreFirewallRule `
     --yes
 }
 ```
