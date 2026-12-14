@@ -2,6 +2,8 @@
 
 Run these commands in PowerShell with Azure CLI signed in to the intended subscription. Replace the email address with a real alert recipient. No secrets are stored in this repository or GitHub.
 
+Complete the [prerequisites in the README](README.md#prerequisites) before continuing.
+
 ## 1. Create the resource groups and deploy shared resources
 
 ```powershell
@@ -171,9 +173,10 @@ az deployment group create `
     planInSameGroup=$planInSameGroup
 ```
 
-This step can be run in Azure Cloud Shell, which has `az` and `psql`, or on your laptop. Temporarily allow the operator's current public IPv4 address through the server firewall. Remove the rule after provisioning, including if the query fails:
+Run this on your laptop. Temporarily allow the operator's current public IPv4 address through the server firewall. Remove the rule after provisioning, including if the query fails:
 
 ```powershell
+Get-Command az, psql -ErrorAction Stop | Out-Null
 $operatorIp = (Invoke-RestMethod -Uri "https://api.ipify.org").Trim()
 $provisioningRule = "operator-provisioning"
 az postgres flexible-server firewall-rule create `
@@ -185,8 +188,9 @@ az postgres flexible-server firewall-rule create `
 Start-Sleep -Seconds 120
 try {
   $env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
-  psql "host=$serverName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
+  psql --set ON_ERROR_STOP=1 "host=$serverName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
     -c "SELECT * FROM pgaadauth_create_principal('$appName', false, false);"
+  if ($LASTEXITCODE -ne 0) { throw "Database identity provisioning failed" }
 } finally {
   Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
   az postgres flexible-server firewall-rule delete `
@@ -209,9 +213,10 @@ Temporarily change the production environment variable `POSTGRES_SERVER_NAME` to
 
 ## 7. Restore test and timing
 
-Use the UTC restore point recorded in the successful deployment's **Actions → Deploy** job summary. This step can be run in Azure Cloud Shell, which has `az` and `psql`, or on your laptop. Restore to a new server name, then measure how long the command takes:
+Use the UTC restore point recorded in the successful deployment's **Actions → Deploy** job summary. Run this on your laptop. Restore to a new server name, then measure how long the command takes:
 
 ```powershell
+Get-Command az, psql -ErrorAction Stop | Out-Null
 $restoreName = "spike-deploy-restore-$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmm'))"
 $restoreTime = "<UTC restore point from the job summary>"
 $restoreStarted = Get-Date
@@ -227,7 +232,7 @@ Write-Host "Restore elapsed: $($restoreElapsed.ToString())"
 
 After Azure reports the new server ready, confirm its Entra administrator/auth settings and query `pg_database` on the restored server to verify `spike_deploy` exists. Record the restore duration and whether the identity/principal setup was preserved. A restored copy is separate from the live server; do not repoint the app for this test. Delete the restored server straight after the test.
 
-Temporarily allow the Azure Cloud Shell's or laptop's current public IPv4 address through the restored server's firewall, wait for the rule to propagate, then remove it after the query:
+Temporarily allow the laptop's current public IPv4 address through the restored server's firewall, wait for the rule to propagate, then remove it after the query:
 
 ```powershell
 $operatorIp = (Invoke-RestMethod -Uri "https://api.ipify.org").Trim()
@@ -242,8 +247,9 @@ try {
   Start-Sleep -Seconds 120
   try {
     $env:PGPASSWORD = az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv
-    psql "host=$restoreName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
+    psql --set ON_ERROR_STOP=1 "host=$restoreName.postgres.database.azure.com port=5432 dbname=postgres user=$postgresAdministratorName sslmode=require" `
       -c "SELECT datname FROM pg_database WHERE datname = 'spike_deploy';"
+    if ($LASTEXITCODE -ne 0) { throw "Restore database query failed" }
   } finally {
     Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
     az postgres flexible-server firewall-rule delete `
